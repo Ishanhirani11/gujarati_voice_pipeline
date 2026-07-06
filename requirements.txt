@@ -1,0 +1,18 @@
+# Core pipeline dependencies
+torch
+torchaudio
+yt-dlp
+demucs
+speechbrain
+faster-whisper
+transformers
+sentencepiece
+tts
+librosa
+soundfile
+noisereduce
+gradio
+python-dotenv
+onnxruntime
+numpy
+pandas
