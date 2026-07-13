@@ -1,16 +1,20 @@
 """
 Phase 1 — Data Preparation Pipeline
-Downloads YouTube videos, separates vocals, segments them, and filters by speaker.
+Segments manually-placed audio files, filters by speaker, and transcribes.
+
+YouTube download and Demucs separation have been REMOVED.
+Instead, place your audio files directly in data/manual_audio/.
 
 Usage on Kaggle:
-    1. run_download_and_separate(urls) — download + Demucs vocal separation
-    2. run_segmentation() — Silero VAD segmentation of all vocals in data/separated/
-    3. run_speaker_filter() — ECAPA-TDNN speaker verification to discard crowd singing
+    1. Place audio files in data/manual_audio/ (WAV, MP3, M4A, OGG, FLAC)
+    2. run_segmentation() — converts to WAV if needed, then Silero VAD segmentation
+    3. run_speaker_filter() — ECAPA-TDNN speaker verification to discard non-speaker audio
     4. run_transcription() — faster-whisper Gujarati ASR + metadata.csv generation
 """
 
 import os
 import sys
+import subprocess
 from typing import List, Dict
 import logging
 
@@ -26,104 +30,117 @@ logger = logging.getLogger(__name__)
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from config.settings import config
-from services.downloader import download_audio
-from services.separator import separate_vocals
 from services.vad import segment_audio
 from services.speaker_filter import filter_segments
 from services.transcriber import transcribe_all_filtered
 
 
-def run_download_and_separate(urls: list[str]):
+# Supported input formats (will be converted to WAV if not already)
+_SUPPORTED_FORMATS = (".wav", ".mp3", ".m4a", ".ogg", ".flac")
+
+
+def _convert_to_wav(input_path: str, output_path: str, target_sr: int = 22050) -> str:
     """
-    Downloads audio from each YouTube URL, then separates vocals using Demucs.
+    Convert any supported audio format to WAV (22050 Hz mono) using ffmpeg.
 
     Args:
-        urls: List of YouTube video URLs.
+        input_path: Path to the input audio file.
+        output_path: Path to save the converted WAV file.
+        target_sr: Target sample rate (default 22050 Hz).
+
+    Returns:
+        Absolute path to the converted WAV file.
     """
-    total = len(urls)
-    results = {"downloaded": [], "separated": [], "failed": []}
+    if os.path.exists(output_path) and os.path.getsize(output_path) > 0:
+        logger.info(f"  [SKIP] Already converted: {os.path.basename(output_path)}")
+        return os.path.abspath(output_path)
 
-    for i, url in enumerate(urls, 1):
-        logger.info(f"\n{'='*60}")
-        logger.info(f"[{i}/{total}] Processing: {url}")
-        logger.info(f"{'='*60}")
+    cmd = [
+        "ffmpeg", "-y",
+        "-i", input_path,
+        "-ar", str(target_sr),
+        "-ac", "1",  # mono
+        "-acodec", "pcm_s16le",
+        output_path,
+    ]
 
-        try:
-            # Step 1: Download audio
-            logger.info("[STEP 1/2] Downloading audio...")
-            audio_path = download_audio(url, config.raw_audio_dir)
-            results["downloaded"].append(audio_path)
-            logger.info(f"  -> {audio_path}")
+    try:
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+        if result.returncode != 0:
+            raise RuntimeError(f"ffmpeg failed: {result.stderr[:300]}")
+    except FileNotFoundError:
+        raise RuntimeError(
+            "ffmpeg not found. Install with: apt-get install ffmpeg"
+        )
 
-            # Step 2: Separate vocals
-            logger.info("[STEP 2/2] Separating vocals with Demucs...")
-            vocals_path = separate_vocals(audio_path, config.separated_dir)
-            results["separated"].append(vocals_path)
-            logger.info(f"  -> {vocals_path}")
-
-        except Exception as e:
-            logger.error(f"[FAILED] {url}\n  Error: {e}")
-            results["failed"].append({"url": url, "error": str(e)})
-            continue  # Move on to the next video
-
-    # --- Print summary ---
-    logger.info(f"\n{'='*60}")
-    logger.info("SUMMARY")
-    logger.info(f"{'='*60}")
-    logger.info(f"  Downloaded:  {len(results['downloaded'])}/{total}")
-    logger.info(f"  Separated:   {len(results['separated'])}/{total}")
-    logger.info(f"  Failed:      {len(results['failed'])}/{total}")
-
-    if results["failed"]:
-        logger.info("\nFailed URLs:")
-        for f in results["failed"]:
-            logger.info(f"  - {f['url']}: {f['error'][:100]}")
-
-    return results
+    logger.info(f"  [CONVERTED] {os.path.basename(input_path)} → {os.path.basename(output_path)}")
+    return os.path.abspath(output_path)
 
 
 def run_segmentation():
     """
-    Loops through all vocal files in data/separated/ and segments them
-    into 2–10 second chunks using Silero VAD.
-    Output goes to data/segments/audio/<video_id>/seg_0001.wav, ...
+    Reads audio files from data/manual_audio/, converts non-WAV files to
+    WAV (22050 Hz mono), then segments them into 2–10 second chunks using Silero VAD.
+
+    Output goes to data/segments/audio/<source_name>/
     """
-    separated_dir = config.separated_dir
+    manual_dir = config.manual_audio_dir
     segments_audio_dir = os.path.join(config.segments_dir, "audio")
 
-    # Find all vocal WAV files
-    vocal_files = sorted([
-        f for f in os.listdir(separated_dir)
-        if f.endswith(".wav")
+    # Find all supported audio files
+    if not os.path.exists(manual_dir):
+        logger.error(f"Manual audio directory not found: {manual_dir}")
+        logger.error("Create it and place your audio files there.")
+        return []
+
+    audio_files = sorted([
+        f for f in os.listdir(manual_dir)
+        if f.lower().endswith(_SUPPORTED_FORMATS)
     ])
 
-    if not vocal_files:
-        logger.warning(f"No vocal files found in {separated_dir}")
+    if not audio_files:
+        logger.warning(f"No audio files found in {manual_dir}")
+        logger.warning(f"Supported formats: {', '.join(_SUPPORTED_FORMATS)}")
         return []
 
     all_segments = []
-    total = len(vocal_files)
+    total = len(audio_files)
 
-    for i, filename in enumerate(vocal_files, 1):
+    for i, filename in enumerate(audio_files, 1):
         logger.info(f"\n{'='*60}")
-        logger.info(f"[{i}/{total}] Segmenting: {filename}")
+        logger.info(f"[{i}/{total}] Processing: {filename}")
         logger.info(f"{'='*60}")
 
-        audio_path = os.path.join(separated_dir, filename)
-        # Create a subdirectory per source file to keep segments organized
+        input_path = os.path.join(manual_dir, filename)
         basename = os.path.splitext(filename)[0]
+        ext = os.path.splitext(filename)[1].lower()
+
+        # Convert to WAV if not already WAV
+        if ext != ".wav":
+            converted_dir = os.path.join("data", "converted_audio")
+            os.makedirs(converted_dir, exist_ok=True)
+            wav_path = os.path.join(converted_dir, f"{basename}.wav")
+            try:
+                input_path = _convert_to_wav(input_path, wav_path, config.sample_rate)
+            except Exception as e:
+                logger.error(f"  [FAILED] Conversion failed for {filename}: {e}")
+                continue
+        else:
+            input_path = os.path.abspath(input_path)
+
+        # Segment with Silero VAD
         seg_output_dir = os.path.join(segments_audio_dir, basename)
 
         try:
             segments = segment_audio(
-                audio_path=audio_path,
+                audio_path=input_path,
                 output_dir=seg_output_dir,
                 min_segment_sec=config.min_segment_sec,
                 max_segment_sec=config.max_segment_sec,
                 target_sr=config.sample_rate,
             )
             all_segments.extend(segments)
-            logger.info(f"  -> {len(segments)} segments saved to {seg_output_dir}")
+            logger.info(f"  → {len(segments)} segments saved to {seg_output_dir}")
         except Exception as e:
             logger.error(f"[FAILED] {filename}: {e}")
             continue
@@ -211,20 +228,3 @@ def run_transcription():
     )
 
     return metadata
-
-
-# ============================================================
-#  PASTE YOUR YOUTUBE URLs BELOW
-# ============================================================
-if __name__ == "__main__":
-    urls = [
-        # Paste your YouTube URLs here, one per line:
-        # "https://youtube.com/watch?v=VIDEO_ID_1",
-        # "https://youtube.com/watch?v=VIDEO_ID_2",
-    ]
-
-    if not urls:
-        print("⚠️  No URLs provided. Edit this file and add YouTube URLs to the `urls` list.")
-        sys.exit(1)
-
-    run_download_and_separate(urls)

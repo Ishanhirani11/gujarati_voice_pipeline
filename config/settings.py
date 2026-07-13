@@ -7,6 +7,7 @@ load_dotenv()
 @dataclass
 class PipelineConfig:
     raw_audio_dir: str = "data/raw_audio"
+    manual_audio_dir: str = "data/manual_audio"
     separated_dir: str = "data/separated"
     segments_dir: str = "data/segments"
     filtered_dir: str = "data/filtered"

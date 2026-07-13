@@ -188,7 +188,7 @@ def transcribe_all_filtered(
             with open(txt_path, "r", encoding="utf-8") as f:
                 existing_text = f.read().strip()
 
-            duration = librosa.get_duration(filename=audio_path)
+            duration = librosa.get_duration(path=audio_path)
             metadata.append({
                 "audio_file": os.path.abspath(audio_path),
                 "transcript": existing_text,
@@ -212,7 +212,7 @@ def transcribe_all_filtered(
                 f.write(text)
 
             # Get duration
-            duration = librosa.get_duration(filename=audio_path)
+            duration = librosa.get_duration(path=audio_path)
 
             metadata.append({
                 "audio_file": os.path.abspath(audio_path),
